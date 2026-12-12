@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; font-src https://cdnjs.cloudflare.com; img-src 'self' https: data:; connect-src https://api.github.com; base-uri 'self'; object-src 'none'">
+    <meta name="referrer" content="no-referrer">
     <title>Auto Dowm - Releases</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
@@ -388,9 +390,8 @@
 
         <section id="summary" class="summary" aria-live="polite"></section>
 
-        <section id="releases" aria-live="polite">
-            <div class="loader" id="loader"></div>
-        </section>
+        <div class="loader" id="loader"></div>
+        <section id="releases" aria-live="polite"></section>
 
         <section id="pagination" class="pagination" aria-label="Paginação"></section>
     </main>
@@ -421,21 +422,38 @@
             currentPage: 1
         };
 
+
         const formatDate = (dateString) => {
+            const date = new Date(dateString);
+            if (Number.isNaN(date.getTime())) return 'data desconhecida';
             const options = { year: 'numeric', month: 'short', day: 'numeric' };
-            return new Date(dateString).toLocaleDateString('pt-BR', options);
+            return date.toLocaleDateString('pt-BR', options);
         };
 
         const formatBytes = (bytes, decimals = 2) => {
-            if (!+bytes) return '0 Bytes';
+            const value = Number(bytes);
+            if (!Number.isFinite(value) || value <= 0) return '0 Bytes';
             const k = 1024;
             const dm = decimals < 0 ? 0 : decimals;
-            const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB'];
+            const i = Math.min(sizes.length - 1, Math.floor(Math.log(value) / Math.log(k)));
+            return `${parseFloat((value / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
         };
 
-        const totalDownloads = (release) => release.assets.reduce((acc, asset) => acc + asset.download_count, 0);
+        // owner/repo vêm da URL ou dos inputs: validar antes de qualquer chamada.
+        const isValidOwner = (value) => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(String(value || ''));
+        const isValidRepo = (value) => /^[A-Za-z0-9._-]{1,100}$/.test(String(value || '')) && value !== '.' && value !== '..';
+        const isValidOwnerRepo = () => isValidOwner(state.owner) && isValidRepo(state.repo);
+
+        // URLs da API/cache só viram href se forem http/https.
+        const safeUrl = (value) => {
+            try {
+                const url = new URL(String(value || ''));
+                return (url.protocol === 'http:' || url.protocol === 'https:') ? url.href : null;
+            } catch { return null; }
+        };
+
+        const totalDownloads = (release) => (Array.isArray(release.assets) ? release.assets : []).reduce((acc, asset) => acc + (Number(asset.download_count) || 0), 0);
 
         const buildApiURL = (page = 1) => `https://api.github.com/repos/${encodeURIComponent(state.owner)}/${encodeURIComponent(state.repo)}/releases?per_page=${API_PAGE_SIZE}&page=${page}`;
 
@@ -518,30 +536,44 @@
             storageSet(getCacheKey(), JSON.stringify(payload));
         };
 
-        const fetchAllReleases = async () => {
-            const all = [];
-            let page = 1;
 
-            while (true) {
-                const response = await fetch(buildApiURL(page));
+        const MAX_RELEASE_PAGES = 10; // teto de 1.000 releases
+        const fetchAllReleases = async () => {
+            if (!isValidOwnerRepo()) {
+                throw new Error('Owner/repo inválido: use apenas letras, números, hífen, ponto e sublinhado, nos formatos do GitHub.');
+            }
+            const all = [];
+            for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 15000);
+                let response;
+                try {
+                    response = await fetch(buildApiURL(page), { signal: controller.signal });
+                } catch (error) {
+                    if (error && error.name === 'AbortError') throw new Error('Tempo esgotado ao consultar a API do GitHub (15s).');
+                    throw error;
+                } finally {
+                    clearTimeout(timer);
+                }
+                if (response.status === 403 || response.status === 429) {
+                    const remaining = response.headers.get('x-ratelimit-remaining');
+                    const reset = Number(response.headers.get('x-ratelimit-reset'));
+                    const when = reset ? ` Tente de novo após ${new Date(reset * 1000).toLocaleTimeString('pt-BR')}.` : '';
+                    if (remaining === '0' || response.status === 429) {
+                        throw new Error(`Limite de requisições da API do GitHub atingido.${when}`);
+                    }
+                }
+                if (response.status === 404) {
+                    throw new Error('Repositório não encontrado (404): confira owner/repo e se ele é público.');
+                }
                 if (!response.ok) {
                     throw new Error(`Erro HTTP: ${response.status}`);
                 }
-
                 const pageData = await response.json();
-                if (!Array.isArray(pageData) || pageData.length === 0) {
-                    break;
-                }
-
+                if (!Array.isArray(pageData) || pageData.length === 0) break;
                 all.push(...pageData);
-
-                if (pageData.length < API_PAGE_SIZE) {
-                    break;
-                }
-
-                page += 1;
+                if (pageData.length < API_PAGE_SIZE) break;
             }
-
             return all;
         };
 
@@ -587,11 +619,11 @@
         };
 
         const renderSummary = (releases) => {
-            const assets = releases.reduce((acc, release) => acc + release.assets.length, 0);
+            const assets = releases.reduce((acc, release) => acc + (Array.isArray(release.assets) ? release.assets.length : 0), 0);
             const downloads = releases.reduce((acc, release) => acc + totalDownloads(release), 0);
             const totalPages = Math.max(1, Math.ceil(releases.length / PAGE_SIZE));
 
-            summaryContainer.innerHTML = '';
+            summaryContainer.replaceChildren();
 
             const badges = [
                 `Repositório: ${state.owner}/${state.repo}`,
@@ -651,7 +683,7 @@
                 state.currentPage = totalPages;
             }
 
-            paginationContainer.innerHTML = '';
+            paginationContainer.replaceChildren();
 
             const prevBtn = document.createElement('button');
             prevBtn.type = 'button';
@@ -680,7 +712,7 @@
         };
 
         const renderReleases = () => {
-            releasesContainer.innerHTML = '';
+            releasesContainer.replaceChildren();
             const filtered = getFilteredReleases();
             const sorted = sortReleases(filtered, sortSelect.value);
             const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
@@ -696,7 +728,7 @@
             renderPagination(sorted.length);
 
             if (paginated.length === 0) {
-                releasesContainer.innerHTML = '<div class="empty">Nenhum resultado encontrado com os filtros atuais.</div>';
+                const empty = document.createElement('div'); empty.className = 'empty'; empty.textContent = 'Nenhum resultado encontrado com os filtros atuais.'; releasesContainer.appendChild(empty);
                 return;
             }
 
@@ -710,7 +742,7 @@
                 const title = document.createElement('h2');
                 title.className = 'release-title';
                 const titleLink = document.createElement('a');
-                titleLink.href = release.html_url;
+                titleLink.href = safeUrl(release.html_url) || '#';
                 titleLink.target = '_blank';
                 titleLink.rel = 'noopener noreferrer';
                 titleLink.textContent = release.name || release.tag_name;
@@ -732,39 +764,43 @@
 
                 const date = document.createElement('div');
                 date.className = 'release-date';
-                date.textContent = `Publicado em: ${formatDate(release.published_at)} • ${release.assets.length} arquivo(s) • ${totalDownloads(release)} downloads`;
+                date.textContent = `Publicado em: ${formatDate(release.published_at)} • ${(Array.isArray(release.assets) ? release.assets.length : 0)} arquivo(s) • ${totalDownloads(release)} downloads`;
                 header.appendChild(date);
 
                 const body = createReleaseBody(release);
                 const assetsContainer = document.createElement('div');
                 assetsContainer.className = 'assets-list';
 
-                if (release.assets.length > 0) {
+                if ((Array.isArray(release.assets) ? release.assets.length : 0) > 0) {
                     release.assets.forEach((asset) => {
                         const row = document.createElement('div');
                         row.className = 'asset-row';
 
                         const btn = document.createElement('a');
                         btn.className = 'download-btn';
-                        btn.href = asset.browser_download_url;
+                        btn.href = safeUrl(asset.browser_download_url) || '#';
                         btn.target = '_blank';
                         btn.rel = 'noopener noreferrer';
-                        btn.innerHTML = `
-                            <i class="fas fa-download"></i>
-                            <div class="file-info">
-                                <span class="file-name"></span>
-                                <span class="file-size"></span>
-                            </div>
-                        `;
-                        btn.querySelector('.file-name').textContent = asset.name;
-                        btn.querySelector('.file-size').textContent = `${formatBytes(asset.size)} • ${asset.download_count} downloads`;
+
+                        const icon = document.createElement('i');
+                        icon.className = 'fas fa-download';
+                        const fileInfo = document.createElement('div');
+                        fileInfo.className = 'file-info';
+                        const fileName = document.createElement('span');
+                        fileName.className = 'file-name';
+                        fileName.textContent = asset.name || 'arquivo';
+                        const fileSize = document.createElement('span');
+                        fileSize.className = 'file-size';
+                        fileSize.textContent = `${formatBytes(asset.size)} • ${Number(asset.download_count) || 0} downloads`;
+                        fileInfo.append(fileName, fileSize);
+                        btn.append(icon, fileInfo);
 
                         const copyBtn = document.createElement('button');
                         copyBtn.type = 'button';
                         copyBtn.className = 'copy-btn';
                         copyBtn.textContent = 'Copiar link';
                         copyBtn.addEventListener('click', async () => {
-                            const ok = await copyToClipboard(asset.browser_download_url);
+                            const downloadUrl = safeUrl(asset.browser_download_url); const ok = downloadUrl ? await copyToClipboard(downloadUrl) : false;
                             copyBtn.textContent = ok ? 'Copiado!' : 'Falhou';
                             setTimeout(() => {
                                 copyBtn.textContent = 'Copiar link';
@@ -792,7 +828,7 @@
 
         const loadReleases = async () => {
             loader.style.display = 'block';
-            releasesContainer.innerHTML = '';
+            releasesContainer.replaceChildren();
 
             const cached = getCachedReleases();
             if (cached) {
@@ -813,8 +849,8 @@
             const owner = ownerInput.value.trim();
             const repo = repoInput.value.trim();
 
-            if (!owner || !repo) {
-                alert('Informe owner e repo válidos.');
+            if (!isValidOwner(owner) || !isValidRepo(repo)) {
+                alert('Informe owner e repo válidos (formatos do GitHub: letras, números, hífen, ponto e sublinhado).');
                 return;
             }
 
@@ -842,19 +878,28 @@
             themeToggle.addEventListener('click', toggleTheme);
         };
 
+
         const renderError = (error) => {
             loader.style.display = 'none';
             console.error('Erro:', error);
-            summaryContainer.innerHTML = '';
-            paginationContainer.innerHTML = '';
-            releasesContainer.innerHTML = `
-                <div class="error-msg">
-                    <h3><i class="fas fa-exclamation-triangle"></i> Ops!</h3>
-                    <p>Não foi possível carregar as releases de ${state.owner}/${state.repo}.</p>
-                    <p>Verifique se o repositório é público ou tente novamente mais tarde.</p>
-                    <small>Erro: ${error.message}</small>
-                </div>
-            `;
+            summaryContainer.replaceChildren();
+            paginationContainer.replaceChildren();
+            releasesContainer.replaceChildren();
+            const box = document.createElement('div');
+            box.className = 'error-msg';
+            const title = document.createElement('h3');
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-exclamation-triangle';
+            title.append(icon, document.createTextNode(' Ops!'));
+            const detail = document.createElement('p');
+            // owner/repo são entrada do usuário: sempre texto puro, nunca HTML.
+            detail.textContent = `Não foi possível carregar as releases de ${state.owner}/${state.repo}.`;
+            const hint = document.createElement('p');
+            hint.textContent = 'Verifique se o repositório é público ou tente novamente mais tarde.';
+            const small = document.createElement('small');
+            small.textContent = `Erro: ${error && error.message ? error.message : error}`;
+            box.append(title, detail, hint, small);
+            releasesContainer.appendChild(box);
         };
 
         const init = async () => {

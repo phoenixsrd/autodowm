@@ -64,3 +64,11 @@ Os ícones vêm do Font Awesome, carregado por CDN (`cdnjs.cloudflare.com`). Sem
 - Apenas repositórios públicos funcionam sem autenticação.
 - O aplicativo não hospeda os arquivos: os downloads vêm diretamente do GitHub.
 - O cache pode exibir dados antigos por até cinco minutos. Para forçar a atualização, aguarde o cache expirar.
+
+## Segurança
+
+- `owner`/`repo` (da URL ou dos campos) são validados com os formatos de nome do GitHub antes de chamar a API, e a mensagem de erro é montada com `textContent`: um link com HTML em `owner` mostra o erro em texto puro, sem executar nada.
+- URLs vindas da API ou do cache local só viram `href`/link copiado se forem `http:`/`https:`.
+- A busca de releases tem teto de páginas (1.000 releases), timeout de 15s por página e mensagem específica para rate limit da API. Há uma Content-Security-Policy via `<meta>` (o script continua inline, por isso `'unsafe-inline'` em `script-src`).
+- Não há segredos nem variáveis de ambiente: só a API pública do GitHub, sem autenticação. Não cole tokens no código do cliente.
+- Testes estáticos (parse e padrões, sem executar o site): `node tests/static-check.mjs`. O Dependabot acompanha as GitHub Actions; o workflow de CI (`.github/workflows/ci.yml`) não pôde ser enviado pelo app do Muse (403, sem permissão de workflows) e precisa ser adicionado pelo dono do repositório para rodar o mesmo teste em push/PR.
